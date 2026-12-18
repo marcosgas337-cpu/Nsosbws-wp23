@@ -1,0 +1,297 @@
+
+name: Windows RDP via Tailscale ARM64
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        description: "Run 5-minute test"
+        type: boolean
+        default: false
+
+      runtime_minutes:
+        description: "Runtime in minutes (max 355)"
+        required: false
+        default: "355"
+
+concurrency:
+  group: tailscale-rdp-singleton
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  RDP_USER: Bullettemporary
+  TS_HOSTNAME: bullet
+
+jobs:
+  rdp:
+    runs-on: windows-11-arm
+    timeout-minutes: 360
+
+    steps:
+      # 1. Verify Windows
+      - name: Verify Windows 11 ARM64
+        run: |
+          Get-ComputerInfo |
+            Select-Object WindowsProductName, WindowsVersion, OsBuildNumber, OsArchitecture
+
+          if ((Get-CimInstance Win32_OperatingSystem).OSArchitecture -notmatch "ARM") {
+            Write-Warning "Runner architecture is not ARM64."
+          }
+
+          $store = Get-AppxPackage -AllUsers -Name Microsoft.WindowsStore -ErrorAction SilentlyContinue
+
+          if ($store) {
+            Write-Host "Microsoft Store detected."
+          } else {
+            Write-Warning "Microsoft Store was not found."
+          }
+
+      # 2. Install Tailscale
+      - name: Install Tailscale
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $exe = "C:\Program Files\Tailscale\tailscale.exe"
+
+          if (-not (Test-Path $exe)) {
+            $installer = "$env:TEMP\tailscale-setup.exe"
+
+            Invoke-WebRequest `
+              -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" `
+              -OutFile $installer
+
+            $process = Start-Process `
+              -FilePath $installer `
+              -ArgumentList "/quiet" `
+              -Wait `
+              -PassThru
+
+            if ($process.ExitCode -ne 0) {
+              throw "Tailscale installation failed: $($process.ExitCode)"
+            }
+          }
+
+          if (-not (Test-Path $exe)) {
+            throw "Tailscale executable not found after installation."
+          }
+
+          $service = Get-Service -Name "Tailscale" -ErrorAction Stop
+
+          if ($service.Status -ne "Running") {
+            Start-Service -Name "Tailscale"
+          }
+
+          $service = Get-Service -Name "Tailscale"
+          $service.WaitForStatus(
+            "Running",
+            [TimeSpan]::FromSeconds(30)
+          )
+
+          & $exe version
+
+      # 3. Configure Windows RDP
+      - name: Configure RDP
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $password = $env:RDP_PASSWORD
+
+          if ([string]::IsNullOrWhiteSpace($password)) {
+            throw "Configure RDP_PASSWORD in GitHub Secrets."
+          }
+
+          $sec = ConvertTo-SecureString $password -AsPlainText -Force
+          $user = $env:RDP_USER
+
+          if (-not (Get-LocalUser -Name $user -ErrorAction SilentlyContinue)) {
+            New-LocalUser `
+              -Name $user `
+              -Password $sec `
+              -AccountNeverExpires
+          } else {
+            Set-LocalUser -Name $user -Password $sec
+            Enable-LocalUser -Name $user
+          }
+
+          Add-LocalGroupMember `
+            -Group "Administrators" `
+            -Member $user `
+            -ErrorAction SilentlyContinue
+
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member $user `
+            -ErrorAction SilentlyContinue
+
+          Set-ItemProperty `
+            "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
+            -Name fDenyTSConnections `
+            -Value 0
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          Write-Host "RDP configured for $user."
+
+      # 4. Connect Tailscale
+      - name: Connect Tailscale
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            throw "Configure TS_AUTHKEY in GitHub Secrets."
+          }
+
+          if (-not (Test-Path $ts)) {
+            throw "Tailscale executable not found."
+          }
+
+          # Verify service
+          $service = Get-Service -Name "Tailscale" -ErrorAction Stop
+
+          if ($service.Status -ne "Running") {
+            Start-Service -Name "Tailscale"
+          }
+
+          $service = Get-Service -Name "Tailscale"
+          $service.WaitForStatus(
+            "Running",
+            [TimeSpan]::FromSeconds(30)
+          )
+
+          # Connect to tailnet
+          & $ts up `
+            "--authkey=$env:TS_AUTHKEY" `
+            "--hostname=$env:TS_HOSTNAME" `
+            --unattended `
+            --accept-routes `
+            --accept-dns=false `
+            --timeout=60s
+
+          if ($LASTEXITCODE -ne 0) {
+            & $ts status
+            throw "Tailscale authentication or connection failed."
+          }
+
+          # Wait for Tailscale IPv4
+          $ip4 = $null
+
+          for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Seconds 2
+
+            $result = & $ts ip -4 2>$null
+
+            if ($LASTEXITCODE -eq 0 -and $result) {
+              $ip4 = ($result | Select-Object -First 1).Trim()
+
+              if ($ip4 -match '^100\.') {
+                break
+              }
+            }
+          }
+
+          if (-not $ip4 -or $ip4 -notmatch '^100\.') {
+            & $ts status
+            throw "Tailscale did not receive a valid IPv4 address."
+          }
+
+          # Get connection details
+          $json = & $ts status --json
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not retrieve Tailscale status."
+          }
+
+          $status = $json | ConvertFrom-Json
+
+          $fqdn = $status.Self.DNSName
+          $derp = $status.Self.DERP
+
+          "### RDP Connection" >> $env:GITHUB_STEP_SUMMARY
+          "Host: $env:TS_HOSTNAME" >> $env:GITHUB_STEP_SUMMARY
+          "IPv4: $ip4" >> $env:GITHUB_STEP_SUMMARY
+          "MagicDNS: $fqdn" >> $env:GITHUB_STEP_SUMMARY
+          "DERP: $derp" >> $env:GITHUB_STEP_SUMMARY
+          "User: $env:RDP_USER" >> $env:GITHUB_STEP_SUMMARY
+
+          Write-Host "Tailscale IPv4: $ip4"
+          Write-Host "MagicDNS: $fqdn"
+          Write-Host "DERP: $derp"
+
+      # 5. Keep RDP alive
+      - name: Keep RDP alive
+        env:
+          TEST_MODE: ${{ inputs.test_mode }}
+          REQUESTED_RUNTIME: ${{ inputs.runtime_minutes }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $minutes = 355
+
+          if ("$env:REQUESTED_RUNTIME" -match '^\d+$') {
+            $minutes = [int]$env:REQUESTED_RUNTIME
+          }
+
+          if ("$env:TEST_MODE" -eq "true") {
+            $minutes = 5
+          }
+
+          if ($minutes -lt 1 -or $minutes -gt 355) {
+            throw "Runtime must be between 1 and 355 minutes."
+          }
+
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+          $end = (Get-Date).AddMinutes($minutes)
+
+          while ((Get-Date) -lt $end) {
+            $service = Get-Service -Name "Tailscale"
+
+            if ($service.Status -ne "Running") {
+              Write-Warning "Tailscale service stopped. Attempting restart."
+              Start-Service -Name "Tailscale"
+              $service = Get-Service -Name "Tailscale"
+              $service.WaitForStatus(
+                "Running",
+                [TimeSpan]::FromSeconds(30)
+              )
+            }
+
+            $currentIP = & $ts ip -4 2>$null
+
+            if ($LASTEXITCODE -ne 0 -or -not $currentIP) {
+              Write-Warning "Tailscale IP unavailable. Checking connection."
+              & $ts status
+            }
+
+            $remaining = [math]::Ceiling(
+              ($end - (Get-Date)).TotalMinutes
+            )
+
+            Write-Host "RDP alive - $remaining minutes remaining"
+
+            Start-Sleep -Seconds 60
+          }
+
+      # 6. Cleanup
+      - name: Cleanup
+        if: always()
+        run: |
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+
+          if (Test-Path $ts) {
+            & $ts logout
+          }
+
+          Write-Host "Workflow finished."
