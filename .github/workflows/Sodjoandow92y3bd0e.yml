@@ -1,0 +1,185 @@
+
+name: Windows RDP via Tailscale ARM64
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        description: "Run 5-minute test"
+        type: boolean
+        default: false
+
+      runtime_minutes:
+        description: "Runtime in minutes (max 355)"
+        required: false
+        default: "355"
+
+concurrency:
+  group: tailscale-rdp-singleton
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  RDP_USER: Bullettemporary
+  TS_HOSTNAME: bullet
+
+jobs:
+  rdp:
+    runs-on: windows-11-arm
+    timeout-minutes: 360
+
+    steps:
+      - name: Verify Windows 11
+        run: |
+          Get-ComputerInfo |
+            Select-Object WindowsProductName, WindowsVersion, OsBuildNumber, OsArchitecture
+
+          $store = Get-AppxPackage -AllUsers -Name Microsoft.WindowsStore -ErrorAction SilentlyContinue
+
+          if ($store) {
+            Write-Host "Microsoft Store detected."
+          } else {
+            Write-Warning "Microsoft Store was not found."
+          }
+
+      - name: Install Tailscale
+        run: |
+          $exe = "C:\Program Files\Tailscale\tailscale.exe"
+
+          if (-not (Test-Path $exe)) {
+            $installer = "$env:TEMP\tailscale-setup.exe"
+
+            Invoke-WebRequest `
+              -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" `
+              -OutFile $installer
+
+            Start-Process -FilePath $installer -ArgumentList "/quiet" -Wait
+          }
+
+          Start-Service Tailscale -ErrorAction SilentlyContinue
+
+          & $exe version
+
+      - name: Configure RDP
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $password = $env:RDP_PASSWORD
+
+          if (-not $password) {
+            throw "Configure RDP_PASSWORD in GitHub Secrets."
+          }
+
+          $sec = ConvertTo-SecureString $password -AsPlainText -Force
+          $user = $env:RDP_USER
+
+          if (-not (Get-LocalUser -Name $user -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name $user `
+              -Password $sec `
+              -AccountNeverExpires
+          } else {
+            Set-LocalUser -Name $user -Password $sec
+            Enable-LocalUser -Name $user
+          }
+
+          Add-LocalGroupMember `
+            -Group "Administrators" `
+            -Member $user `
+            -ErrorAction SilentlyContinue
+
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member $user `
+            -ErrorAction SilentlyContinue
+
+          Set-ItemProperty `
+            "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
+            -Name fDenyTSConnections `
+            -Value 0
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          Write-Host "RDP configured for $user."
+
+      - name: Connect Tailscale
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          if (-not $env:TS_AUTHKEY) {
+            throw "Configure TS_AUTHKEY in GitHub Secrets."
+          }
+
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+
+          & $ts up `
+            --authkey=$env:TS_AUTHKEY `
+            --hostname=$env:TS_HOSTNAME `
+            --accept-routes `
+            --accept-dns=false
+
+          Start-Sleep -Seconds 5
+
+          $ip4 = & $ts ip -4
+          $status = & $ts status --json | ConvertFrom-Json
+
+          $fqdn = $status.Self.DNSName
+          $derp = $status.Self.DERP
+
+          "### RDP Connection" >> $env:GITHUB_STEP_SUMMARY
+          "Host: $env:TS_HOSTNAME" >> $env:GITHUB_STEP_SUMMARY
+          "IPv4: $ip4" >> $env:GITHUB_STEP_SUMMARY
+          "MagicDNS: $fqdn" >> $env:GITHUB_STEP_SUMMARY
+          "DERP: $derp" >> $env:GITHUB_STEP_SUMMARY
+          "User: $env:RDP_USER" >> $env:GITHUB_STEP_SUMMARY
+
+          Write-Host "Tailscale IPv4: $ip4"
+          Write-Host "MagicDNS: $fqdn"
+          Write-Host "DERP: $derp"
+
+      - name: Keep RDP alive
+        env:
+          TEST_MODE: ${{ inputs.test_mode }}
+          REQUESTED_RUNTIME: ${{ inputs.runtime_minutes }}
+        run: |
+          $minutes = 355
+
+          if ("$env:REQUESTED_RUNTIME" -match '^\d+$') {
+            $minutes = [int]$env:REQUESTED_RUNTIME
+          }
+
+          if ("$env:TEST_MODE" -eq "true") {
+            $minutes = 5
+          }
+
+          if ($minutes -lt 1 -or $minutes -gt 355) {
+            throw "Runtime must be between 1 and 355 minutes."
+          }
+
+          $end = (Get-Date).AddMinutes($minutes)
+
+          while ((Get-Date) -lt $end) {
+            $remaining = [math]::Ceiling(
+              ($end - (Get-Date)).TotalMinutes
+            )
+
+            Write-Host "RDP alive - $remaining minutes remaining"
+
+            Start-Sleep -Seconds 60
+          }
+
+      - name: Cleanup
+        if: always()
+        run: |
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+
+          if (Test-Path $ts) {
+            & $ts logout
+          }
+
+          Write-Host "Workflow finished."
